@@ -1,67 +1,84 @@
 #!/usr/bin/env bash
-set -x
-set -e
-set -u
-set -o pipefail
+# Download FASTQs for a BaseSpace MiSeq project into one directory (files are not merged).
+#
+# Usage: process_miseq.sh <api_server> <access_token> <project_name> <output_path (unused)>
+#
+# Exit codes: 1 = command/download failure (worth retrying),
+#             3 = data validation failure (retrying will not help).
+# No `set -x`: it would print the access token into the task log.
+set -euo pipefail
+shopt -s nullglob
 
-s=${1} #server
-t=${2} #token
-p=${3} #project
-o=${4} #out_path
-
-# export $@
-echo $PATH
+s=${1} # api server
+t=${2} # access token
+p=${3} # project name
+o=${4} # output path - not used
 
 LOCAL=.
 
 # Setup directory structure
 OUTPUTDIR=${LOCAL}/tmp_$( date +"%Y%m%d_%H%M%S" )
-
 MYTMP="${OUTPUTDIR}/mytmp"
-
 FASTQS="${OUTPUTDIR}/fastqs"
-
 mkdir -p "${MYTMP}" "${FASTQS}"
 
-bs download project --api-server=${s} --access-token=${t} -n ${p} -o ${MYTMP} --extension fastq.gz
+# 1. Download all datasets that are not QcFailed (writes ${MYTMP}/datasets.tsv).
+bs_download_datasets.sh "${s}" "${t}" "${p}" "${MYTMP}"
+DATASETS="${MYTMP}/datasets.tsv"
 
-bs list biosample --api-server=${s} --access-token=${t} --project-name=${p}  -f csv | tail -n+2 | cut  -f1 -d, > ${MYTMP}/sample_list.txt
+bs list biosample --api-server="${s}" --access-token="${t}" --project-name="${p}" -f csv \
+    > "${MYTMP}/biosamples.csv" || { echo "ERROR: bs list biosample failed" >&2; exit 1; }
+tail -n+2 "${MYTMP}/biosamples.csv" | cut -f1 -d, | tr -d '\r' > "${MYTMP}/sample_list.txt"
 
-#cat ${MYTMP}/sample_list.txt | awk  '{system(" cat "$MYTMP"/"$1"*/*_R1_001.fastq.gz > "$FASTQS"/"$1"_R1.fastq.gz &&  cat "$MYTMP"/"$1"*/*_R2_001.fastq.gz > "$FASTQS"/"$1"_R2.fastq.gz ")}'
+if [ ! -s "${MYTMP}/sample_list.txt" ]; then
+    echo "ERROR: no biosamples in project ${p}" >&2
+    exit 3
+fi
 
-# check files to move/copy the latest version of fastq files in case of duplicated samples
-for i in ${MYTMP}/*/*.fastq.gz
-do
-   fastq_name=$(basename "$i")
-   fastq_dir=$(dirname "$i")
-   fastq_size=$(stat -c %s  "$fastq_dir/$fastq_name")
+# 2. Move every FASTQ into ${FASTQS}. QcFailed datasets were skipped, so a file name
+#    should appear only once; an identical copy is ignored, a different one is an error
+#    (the old script kept whichever copy was larger, which is a guess).
+conflicts=0
+unmatched=0
+declare -A has_fastq=()
+while IFS=$'\t' read -r id name; do
+    files=("${MYTMP}/${name}_${id}"/*.fastq.gz)
+    [ ${#files[@]} -gt 0 ] || continue
+    # Dataset names are <sample> or, with one dataset per lane, <sample>_L00N.
+    base=${name%_L[0-9][0-9][0-9]}
+    has_fastq[$name]=1
+    has_fastq[$base]=1
 
-   is_exist=false
-    for file in "$FASTQS"/*
-    do
-      # Extract the file name from the path
-      file_name=$(basename "$file")
-      file_dir=$(dirname "$file")
+    if ! grep -qxF -e "$name" -e "$base" "${MYTMP}/sample_list.txt"; then
+        echo "ERROR: dataset ${name} (${id}) has FASTQs but matches no biosample" >&2
+        unmatched=$((unmatched + 1))
+    fi
 
-      # Check if the file name matches the desired filename
-      if [[ "$file_name" == "$fastq_name" ]]; then
-         echo "File $fastq_name exists in the directory."
-         # full_path=$(find $directory -type f -name $filename)
-
-         # Get the size of file
-         file_size=$(stat -c %s "$file")
-         if [[ $fastq_size -gt $file_size ]]; then
-             echo "Override the small file"
-             cp -f "$fastq_dir/$fastq_name" $FASTQS
-         fi
-         is_exist=true
-         break
-      fi
+    for f in "${files[@]}"; do
+        dest="${FASTQS}/$(basename "$f")"
+        if [ -e "$dest" ]; then
+            if cmp -s "$f" "$dest"; then
+                echo "Skipping identical duplicate: $f"
+            else
+                echo "ERROR: $(basename "$f") exists in more than one dataset with different content: $f" >&2
+                conflicts=$((conflicts + 1))
+            fi
+        else
+            mv "$f" "$dest"
+        fi
     done
+done < "$DATASETS"
 
-  if [ -f "$fastq_dir/$fastq_name" ] && [ "$is_exist" == false ]; then
-     echo "new file: coping file"
-     mv "$fastq_dir/$fastq_name" $FASTQS
-  fi
+# 3. Every biosample must have at least one FASTQ.
+missing=()
+while read -r i; do
+    [ -n "$i" ] || continue
+    [ -n "${has_fastq[$i]:-}" ] || missing+=("$i")
+done < "${MYTMP}/sample_list.txt"
 
-done
+n=$(find "${FASTQS}" -maxdepth 1 -name '*.fastq.gz' | wc -l)
+echo "Collected ${n} FASTQ files"
+if [ "$n" -eq 0 ] || [ ${#missing[@]} -gt 0 ] || [ "$conflicts" -gt 0 ] || [ "$unmatched" -gt 0 ]; then
+    [ ${#missing[@]} -eq 0 ] || echo "ERROR: ${#missing[@]} sample(s) without FASTQs: ${missing[*]}" >&2
+    exit 3
+fi
